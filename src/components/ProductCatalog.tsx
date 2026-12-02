@@ -2726,7 +2726,7 @@ function SchedaPublishCard() {
         <Download className="w-4 h-4 text-amber-300" /> 采购表全部图片（给不在乎清晰度的程序用，不给 APP）
       </h3>
       <p className="text-[11px] text-slate-400 mb-3 leading-relaxed">
-        从重点清单那几个文件夹里的所有采购表（Excel）取出每个条码的图片，不管大小、清不清晰、带不带文字，整理到程序目录下的{' '}
+        从重点清单那几个文件夹里的所有采购表（Excel）取出每个条码的图片，不管大小、清不清晰、带不带文字（一张图管几行的，比如同款不同尺寸，这几行的条码都用它；表里这一行没图的，用产品库里这个商品的图），整理到程序目录下的{' '}
         <code className="text-slate-300">publish_scheda</code>：每个条码一个文件夹，里面是 <code className="text-slate-300">01.webp</code>（已经用 AI 放大过的用放大后的）。
         上传到服务器的 <code className="text-slate-300">/srv/img/scheda</code>，和 APP 用的 <code className="text-slate-300">/srv/img/prodotti</code> 分开。别的程序读图：先找{' '}
         <code className="text-slate-300">prodotti/条码/01.webp</code>，没有再找 <code className="text-slate-300">scheda/条码/01.webp</code>。每次只生成有变化的，更新包在{' '}
@@ -2751,6 +2751,11 @@ function SchedaPublishCard() {
               ? `正在生成图片… ${n(st.done)} / ${n(st.total)}`
               : `正在读采购表… ${n(st.filesDone)} / ${n(st.files)} ${st.file || ''}`
             : `已有 ${n(st.published)} 个条码的图片${st.finishedAt ? `（上次：读了 ${n(st.filesRead)} 个有变化的采购表，新写入 ${n(st.written)}，没变化 ${n(st.unchanged)}，移除 ${n(st.removed)}）` : ''}${st.updateDir ? `。这次的更新包：${st.updateDir}` : ''}`}
+          {!st.running && st.finishedAt && (
+            <div className={st.missing ? 'text-amber-300 mt-0.5' : 'text-emerald-300 mt-0.5'}>
+              {st.missing ? `还有 ${n(st.missing)} 个条码采购表里没有图、产品库里也没有：清单在 publish_scheda 文件夹里的「没有图的条码.csv」` : '采购表里每个条码都有图'}
+            </div>
+          )}
           {st.error && <span className="text-rose-300 ml-2">{st.error}</span>}
           {st.warning && <div className="text-amber-300 mt-0.5">{st.warning}</div>}
           <div className="text-slate-500 mt-0.5 break-all">文件夹：{st.folder}</div>

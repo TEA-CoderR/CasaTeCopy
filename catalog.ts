@@ -19,7 +19,7 @@ import { EbayClient, EbayLimitError, EBAY_DAILY_LIMIT, EBAY_DAILY_STOP, type Eba
 import { SUPPLIER_CATALOG_SCHEMA, createSupplierCatalogRouter, findSupplierItems, upsertSupplierItem, saveSupplierImage, hasSupplierItem } from './supplierCatalog';
 import { parseProductPage, maurysPictureTail } from './productDetails';
 import { PORTAL_SITES, isLoginPage, sitemapCategories, parseCategoryPage, parseProductPage as parsePortalProduct, skuVariants, type PortalProduct } from './portalCatalog';
-import { sheetPictures } from './schedaPictures';
+import { sheetPictureReport } from './schedaPictures';
 import { writePublishedPicture, loadSharp, sharpLoadError, pictureSize, originalCandidates, type PublishFormat } from './imageConvert';
 import {
   DEFAULT_SHOPIFY_SITES,
@@ -4244,8 +4244,13 @@ export function createCatalog(deps: CatalogDeps): Router {
   const schedaLibDir = path.join(deps.savedImagesDir, 'scheda_all');
   const schedaPubDir = path.join(path.dirname(deps.savedImagesDir), 'publish_scheda');
   const schedaUpdatesDir = path.join(path.dirname(deps.savedImagesDir), 'publish_updates_scheda');
-  const schedaPubJob = { running: false, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' };
-  type SchedaLib = { files: Record<string, string>; items: Record<string, { file: string; source: string; sheet: string; row: number; bytes: number }> };
+  const schedaPubJob = { running: false, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, missing: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' };
+  type SchedaLib = {
+    files: Record<string, string>;
+    items: Record<string, { file: string; source: string; sheet: string; row: number; bytes: number; shared?: boolean }>;
+    /** barcodes of the tables that got no picture in their spreadsheet */
+    missing?: Record<string, { source: string; sheet: string; row: number; reason: string }>;
+  };
   const schedaLibIndex = () => path.join(schedaLibDir, 'index.json');
   const readJson = <T,>(f: string, def: T): T => {
     try {
@@ -4276,11 +4281,18 @@ export function createCatalog(deps: CatalogDeps): Router {
   async function refreshSchedaLibrary() {
     fs.mkdirSync(schedaLibDir, { recursive: true });
     const lib = readJson<SchedaLib>(schedaLibIndex(), { files: {}, items: {} });
+    lib.missing ||= {};
+    // libraries made before the picture-sharing / EMF rules: read every spreadsheet again once
+    if (getSetting('schedaAll:rules') !== 2) {
+      lib.files = {};
+      setSetting('schedaAll:rules', 2);
+    }
     const files = schedaSourceFiles();
     schedaPubJob.files = files.length;
     const present = new Set(files);
     const drop = (source: string) => {
       for (const [bc, it] of Object.entries(lib.items)) if (it.source === source) delete lib.items[bc];
+      for (const [bc, it] of Object.entries(lib.missing!)) if (it.source === source) delete lib.missing![bc];
     };
     // spreadsheets gone from the folders: their pictures go too
     for (const f of Object.keys(lib.files)) if (!present.has(f)) {
@@ -4300,8 +4312,9 @@ export function createCatalog(deps: CatalogDeps): Router {
       }
       drop(f);
       try {
-        const pics = await sheetPictures(fs.readFileSync(f));
-        for (const p of pics) {
+        const rep = await sheetPictureReport(fs.readFileSync(f));
+        for (const m of rep.missing) lib.missing![searchableBarcode(m.barcode)] = { source: f, sheet: m.sheet, row: m.row, reason: m.reason === 'format' ? `图片格式 ${m.detail || ''} 做不成网页图片` : '表格里这一行没有图' };
+        for (const p of rep.pictures) {
           const bc = searchableBarcode(p.barcode);
           const old = lib.items[bc];
           // the same barcode in several spreadsheets: the bigger picture wins
@@ -4309,7 +4322,7 @@ export function createCatalog(deps: CatalogDeps): Router {
           const name = `${safeFolder(bc)}${p.ext}`;
           if (old && old.file !== name) fs.rmSync(path.join(schedaLibDir, old.file), { force: true });
           fs.writeFileSync(path.join(schedaLibDir, name), p.data);
-          lib.items[bc] = { file: name, source: f, sheet: p.sheet, row: p.row, bytes: p.data.length };
+          lib.items[bc] = { file: name, source: f, sheet: p.sheet, row: p.row, bytes: p.data.length, ...(p.shared ? { shared: true } : {}) };
         }
         lib.files[f] = sig;
         schedaPubJob.filesRead++;
@@ -4319,6 +4332,7 @@ export function createCatalog(deps: CatalogDeps): Router {
       schedaPubJob.filesDone++;
       await new Promise((r) => setImmediate(r));
     }
+    for (const bc of Object.keys(lib.missing!)) if (lib.items[bc]) delete lib.missing![bc]; // pictured in another spreadsheet
     // pictures no spreadsheet refers to any more
     const keep = new Set(Object.values(lib.items).map((x) => x.file));
     for (const n of fs.readdirSync(schedaLibDir)) if (n !== 'index.json' && !keep.has(n)) fs.rmSync(path.join(schedaLibDir, n), { force: true });
@@ -4340,12 +4354,26 @@ export function createCatalog(deps: CatalogDeps): Router {
     const stateFile = path.join(schedaPubDir, '.state.json');
     const state = readJson<Record<string, { sig: string; file: string }>>(stateFile, {});
     const enlarged = d.prepare(`SELECT file FROM supplier_item_images WHERE site = 'scheda' AND item_key = ? ORDER BY idx LIMIT 1`);
-    const entries = Object.entries(lib.items).sort(([a], [b]) => a.localeCompare(b));
+    // a barcode whose spreadsheet row has no picture: the product's picture in the catalogue, if it has any
+    const catalogPic = d.prepare(
+      `SELECT e.image_file AS f FROM product_barcodes b JOIN product_enriched e ON e.product_id = b.product_id
+        WHERE b.barcode IN (?, ?) AND e.image_file IS NOT NULL AND e.image_file <> '' LIMIT 1`
+    );
+    const items: [string, SchedaLib['items'][string] & { catalog?: string }][] = Object.entries(lib.items);
+    const stillMissing: [string, NonNullable<SchedaLib['missing']>[string]][] = [];
+    for (const [bc, m] of Object.entries(lib.missing || {})) {
+      const f = (catalogPic.get(bc, bc.length === 12 ? '0' + bc : bc) as any)?.f as string | undefined;
+      const full = f ? path.join(deps.savedImagesDir, ...String(f).split('/')) : '';
+      if (full && fs.existsSync(full)) items.push([bc, { file: '', source: m.source, sheet: m.sheet, row: m.row, bytes: 0, catalog: full }]);
+      else stillMissing.push([bc, m]);
+    }
+    const entries = items.sort(([a], [b]) => a.localeCompare(b));
+    schedaPubJob.missing = stillMissing.length;
     schedaPubJob.pictures = entries.length;
     schedaPubJob.total = entries.length;
     const changed: string[] = [];
     const removed: string[] = [];
-    const csv = ['barcode,folder,image,enlarged,spreadsheet,sheet,row'];
+    const csv = ['barcode,folder,image,from,spreadsheet,sheet,row'];
     const q = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const next: typeof state = {};
     for (const [bc, it] of entries) {
@@ -4353,7 +4381,7 @@ export function createCatalog(deps: CatalogDeps): Router {
       // the AI-enlarged copy (taken in as the 「采购表图片」 source) when there is one, else the spreadsheet original
       const up = (enlarged.get(bc) as any)?.file as string | undefined;
       const upFull = up ? path.join(deps.savedImagesDir, ...String(up).split('/')) : '';
-      const src = upFull && fs.existsSync(upFull) ? upFull : path.join(schedaLibDir, it.file);
+      const src = it.catalog || (upFull && fs.existsSync(upFull) ? upFull : path.join(schedaLibDir, it.file));
       let sig = '';
       try {
         const st = fs.statSync(src);
@@ -4379,7 +4407,8 @@ export function createCatalog(deps: CatalogDeps): Router {
         schedaPubJob.written++;
       } else schedaPubJob.unchanged++;
       next[folder] = { sig, file };
-      csv.push([q(bc), q(folder), q(`${folder}/${file}`), src === upFull ? 1 : 0, q(path.basename(it.source)), q(it.sheet), it.row].join(','));
+      const from = it.catalog ? 'catalog' : src === upFull ? 'enlarged' : it.shared ? 'shared' : 'sheet';
+      csv.push([q(bc), q(folder), q(`${folder}/${file}`), from, q(path.basename(it.source)), q(it.sheet), it.row].join(','));
       schedaPubJob.done++;
       if (schedaPubJob.done % 100 === 0) await new Promise((r) => setImmediate(r));
     }
@@ -4390,7 +4419,12 @@ export function createCatalog(deps: CatalogDeps): Router {
       schedaPubJob.removed++;
     }
     fs.writeFileSync(stateFile, JSON.stringify(next));
-    fs.writeFileSync(path.join(schedaPubDir, 'barcodes.csv'), '﻿' + csv.join('\r\n'));
+    fs.writeFileSync(path.join(schedaPubDir, 'barcodes.csv'), '\ufeff' + csv.join('\r\n'));
+    // what is still without a picture, to ask the supplier for
+    fs.writeFileSync(
+      path.join(schedaPubDir, '没有图的条码.csv'),
+      '\ufeff' + ['条码,采购表,工作表,行,原因', ...stillMissing.map(([bc, m]) => [q(bc), q(path.basename(m.source)), q(m.sheet), m.row, q(m.reason)].join(','))].join('\r\n')
+    );
     fs.writeFileSync(
       path.join(schedaPubDir, 'README.txt'),
       [
@@ -4400,7 +4434,9 @@ export function createCatalog(deps: CatalogDeps): Router {
         'Quality is NOT checked: small, blurred or with text on it. Not for the app / website - for them use prodotti.',
         'Server: /srv/img/scheda/<barcode>/01.webp   (the good pictures stay in /srv/img/prodotti/<barcode>/01.webp)',
         'A program that accepts any picture: try prodotti/<barcode>/01.webp first, then scheda/<barcode>/01.webp.',
-        'barcodes.csv: barcode, folder, image, enlarged (1 = AI-enlarged copy), spreadsheet, sheet, row',
+        'barcodes.csv: barcode, folder, image, from, spreadsheet, sheet, row',
+        "  from: sheet = its own row's picture; shared = the picture of a row above covering this one (one picture for several",
+        "        sizes / colours); enlarged = AI-enlarged copy; catalog = no picture in the spreadsheet, the catalogue's picture",
       ].join('\r\n')
     );
     schedaPubJob.updateDir = '';
@@ -4453,7 +4489,7 @@ export function createCatalog(deps: CatalogDeps): Router {
     const d = need(res);
     if (!d) return;
     if (schedaPubJob.running) return res.status(409).json({ error: '正在生成' });
-    Object.assign(schedaPubJob, { running: true, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' });
+    Object.assign(schedaPubJob, { running: true, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, missing: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' });
     runSchedaPublish(d)
       .catch((e) => (schedaPubJob.error = e?.message || String(e)))
       .finally(() => {
