@@ -4301,9 +4301,9 @@ export function createCatalog(deps: CatalogDeps): Router {
     const lib = readJson<SchedaLib>(schedaLibIndex(), { files: {}, items: {} });
     lib.missing ||= {};
     // libraries made before the picture-sharing / EMF rules: read every spreadsheet again once
-    if (getSetting('schedaAll:rules') !== 2) {
+    if (getSetting('schedaAll:rules') !== 3) {
       lib.files = {};
-      setSetting('schedaAll:rules', 2);
+      setSetting('schedaAll:rules', 3);
     }
     const files = schedaSourceFiles();
     schedaPubJob.files = files.length;

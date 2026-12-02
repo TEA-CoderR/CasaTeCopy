@@ -268,7 +268,9 @@ export async function sheetPictureReport(buf: Buffer): Promise<{ pictures: Sheet
       }
       return '';
     };
-    if (!pics.length && !head) continue;
+    // a sheet without any picture is not the picture grid (a price list, a shop's copy, a history sheet): its
+    // barcodes are not "missing a picture"
+    if (!pics.length) continue;
     pics.sort((a, b) => a.row - b.row || a.col - b.col);
     const own = new Map<number, (typeof pics)[number]>();
     for (const p of pics) if (!own.has(p.row)) own.set(p.row, p);
