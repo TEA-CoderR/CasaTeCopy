@@ -19,6 +19,7 @@ import { EbayClient, EbayLimitError, EBAY_DAILY_LIMIT, EBAY_DAILY_STOP, type Eba
 import { SUPPLIER_CATALOG_SCHEMA, createSupplierCatalogRouter, findSupplierItems, upsertSupplierItem, saveSupplierImage, hasSupplierItem } from './supplierCatalog';
 import { parseProductPage, maurysPictureTail } from './productDetails';
 import { PORTAL_SITES, isLoginPage, sitemapCategories, parseCategoryPage, parseProductPage as parsePortalProduct, skuVariants, type PortalProduct } from './portalCatalog';
+import { sheetPictures } from './schedaPictures';
 import { writePublishedPicture, loadSharp, sharpLoadError, pictureSize, originalCandidates, type PublishFormat } from './imageConvert';
 import {
   DEFAULT_SHOPIFY_SITES,
@@ -4233,6 +4234,241 @@ export function createCatalog(deps: CatalogDeps): Router {
     if (v && !/\/$/.test(v)) v += '/';
     setSetting('publishUrlPrefix', v);
     res.json({ ok: true, urlPrefix: v });
+  });
+
+  // ---------------- every spreadsheet picture, for programs that take any picture (separate from the app's) ----------------
+  // publish_scheda/<barcode>/01.webp: the picture of each barcode in the purchasing spreadsheets (the focus-list
+  // folders), however small or with text on it. It goes to its own folder on the server (/srv/img/scheda), never into
+  // the app's /srv/img/prodotti: a program that does not mind the quality looks in prodotti first and falls back to
+  // scheda. A picture already enlarged with AI (the 「采购表图片」 source) is used instead of the spreadsheet original.
+  const schedaLibDir = path.join(deps.savedImagesDir, 'scheda_all');
+  const schedaPubDir = path.join(path.dirname(deps.savedImagesDir), 'publish_scheda');
+  const schedaUpdatesDir = path.join(path.dirname(deps.savedImagesDir), 'publish_updates_scheda');
+  const schedaPubJob = { running: false, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' };
+  type SchedaLib = { files: Record<string, string>; items: Record<string, { file: string; source: string; sheet: string; row: number; bytes: number }> };
+  const schedaLibIndex = () => path.join(schedaLibDir, 'index.json');
+  const readJson = <T,>(f: string, def: T): T => {
+    try {
+      return JSON.parse(fs.readFileSync(f, 'utf8')) as T;
+    } catch {
+      return def;
+    }
+  };
+  function schedaSourceFiles(): string[] {
+    const out: string[] = [];
+    const walk = (p: string, depth: number) => {
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        return;
+      }
+      if (st.isDirectory()) {
+        if (depth > 4) return;
+        for (const n of fs.readdirSync(p)) walk(path.join(p, n), depth + 1);
+      } else if (/\.xlsx$/i.test(p) && !path.basename(p).startsWith('~$')) out.push(p);
+    };
+    for (const p of (getSetting('focus:paths') || []) as string[]) walk(p, 0);
+    return [...new Set(out)];
+  }
+
+  /** 1) the library: saved_images/scheda_all/<barcode>.<ext>, re-read only for spreadsheets that changed. */
+  async function refreshSchedaLibrary() {
+    fs.mkdirSync(schedaLibDir, { recursive: true });
+    const lib = readJson<SchedaLib>(schedaLibIndex(), { files: {}, items: {} });
+    const files = schedaSourceFiles();
+    schedaPubJob.files = files.length;
+    const present = new Set(files);
+    const drop = (source: string) => {
+      for (const [bc, it] of Object.entries(lib.items)) if (it.source === source) delete lib.items[bc];
+    };
+    // spreadsheets gone from the folders: their pictures go too
+    for (const f of Object.keys(lib.files)) if (!present.has(f)) {
+      drop(f);
+      delete lib.files[f];
+    }
+    for (const f of files) {
+      schedaPubJob.file = path.basename(f);
+      let sig = '';
+      try {
+        const st = fs.statSync(f);
+        sig = `${st.size}:${Math.round(st.mtimeMs)}`;
+      } catch {}
+      if (sig && lib.files[f] === sig) {
+        schedaPubJob.filesDone++;
+        continue;
+      }
+      drop(f);
+      try {
+        const pics = await sheetPictures(fs.readFileSync(f));
+        for (const p of pics) {
+          const bc = searchableBarcode(p.barcode);
+          const old = lib.items[bc];
+          // the same barcode in several spreadsheets: the bigger picture wins
+          if (old && old.bytes >= p.data.length) continue;
+          const name = `${safeFolder(bc)}${p.ext}`;
+          if (old && old.file !== name) fs.rmSync(path.join(schedaLibDir, old.file), { force: true });
+          fs.writeFileSync(path.join(schedaLibDir, name), p.data);
+          lib.items[bc] = { file: name, source: f, sheet: p.sheet, row: p.row, bytes: p.data.length };
+        }
+        lib.files[f] = sig;
+        schedaPubJob.filesRead++;
+      } catch (e: any) {
+        schedaPubJob.warning = `${path.basename(f)} 读不出来：${String(e?.message || e).slice(0, 100)}`;
+      }
+      schedaPubJob.filesDone++;
+      await new Promise((r) => setImmediate(r));
+    }
+    // pictures no spreadsheet refers to any more
+    const keep = new Set(Object.values(lib.items).map((x) => x.file));
+    for (const n of fs.readdirSync(schedaLibDir)) if (n !== 'index.json' && !keep.has(n)) fs.rmSync(path.join(schedaLibDir, n), { force: true });
+    fs.writeFileSync(schedaLibIndex(), JSON.stringify(lib));
+    return lib;
+  }
+
+  /** 2) publish_scheda/<barcode>/01.<ext> + barcodes.csv, and an update package with only what changed. */
+  async function runSchedaPublish(d: DB) {
+    schedaPubJob.phase = 'read';
+    const lib = await refreshSchedaLibrary();
+    schedaPubJob.phase = 'publish';
+    let format = publishFormat();
+    if (format === 'webp' && !(await loadSharp())) {
+      format = 'original';
+      schedaPubJob.warning = `没有找到图片转换组件，这次按原格式发布（${sharpLoadError().slice(0, 120)}）。双击「更新.bat」更新程序后再生成一次。`;
+    }
+    fs.mkdirSync(schedaPubDir, { recursive: true });
+    const stateFile = path.join(schedaPubDir, '.state.json');
+    const state = readJson<Record<string, { sig: string; file: string }>>(stateFile, {});
+    const enlarged = d.prepare(`SELECT file FROM supplier_item_images WHERE site = 'scheda' AND item_key = ? ORDER BY idx LIMIT 1`);
+    const entries = Object.entries(lib.items).sort(([a], [b]) => a.localeCompare(b));
+    schedaPubJob.pictures = entries.length;
+    schedaPubJob.total = entries.length;
+    const changed: string[] = [];
+    const removed: string[] = [];
+    const csv = ['barcode,folder,image,enlarged,spreadsheet,sheet,row'];
+    const q = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const next: typeof state = {};
+    for (const [bc, it] of entries) {
+      const folder = safeFolder(bc);
+      // the AI-enlarged copy (taken in as the 「采购表图片」 source) when there is one, else the spreadsheet original
+      const up = (enlarged.get(bc) as any)?.file as string | undefined;
+      const upFull = up ? path.join(deps.savedImagesDir, ...String(up).split('/')) : '';
+      const src = upFull && fs.existsSync(upFull) ? upFull : path.join(schedaLibDir, it.file);
+      let sig = '';
+      try {
+        const st = fs.statSync(src);
+        sig = `${format}:${src}:${st.size}:${Math.round(st.mtimeMs)}`;
+      } catch {
+        schedaPubJob.done++;
+        continue;
+      }
+      const prev = state[folder];
+      let file = prev?.file || '';
+      if (!prev || prev.sig !== sig || !fs.existsSync(path.join(schedaPubDir, folder, file))) {
+        const dir = path.join(schedaPubDir, folder);
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.mkdirSync(dir, { recursive: true });
+        try {
+          file = '01' + (await writePublishedPicture(src, path.join(dir, '01'), format));
+        } catch {
+          fs.rmSync(dir, { recursive: true, force: true });
+          schedaPubJob.done++;
+          continue;
+        }
+        changed.push(folder);
+        schedaPubJob.written++;
+      } else schedaPubJob.unchanged++;
+      next[folder] = { sig, file };
+      csv.push([q(bc), q(folder), q(`${folder}/${file}`), src === upFull ? 1 : 0, q(path.basename(it.source)), q(it.sheet), it.row].join(','));
+      schedaPubJob.done++;
+      if (schedaPubJob.done % 100 === 0) await new Promise((r) => setImmediate(r));
+    }
+    for (const folder of Object.keys(state)) {
+      if (next[folder]) continue;
+      fs.rmSync(path.join(schedaPubDir, folder), { recursive: true, force: true });
+      removed.push(folder);
+      schedaPubJob.removed++;
+    }
+    fs.writeFileSync(stateFile, JSON.stringify(next));
+    fs.writeFileSync(path.join(schedaPubDir, 'barcodes.csv'), '﻿' + csv.join('\r\n'));
+    fs.writeFileSync(
+      path.join(schedaPubDir, 'README.txt'),
+      [
+        'CasaTeCopy - every picture of the purchasing spreadsheets (SCHEDA), by barcode',
+        '',
+        'Layout: <barcode>/01.webp - one picture per barcode, as it is in the spreadsheet (or its AI-enlarged copy).',
+        'Quality is NOT checked: small, blurred or with text on it. Not for the app / website - for them use prodotti.',
+        'Server: /srv/img/scheda/<barcode>/01.webp   (the good pictures stay in /srv/img/prodotti/<barcode>/01.webp)',
+        'A program that accepts any picture: try prodotti/<barcode>/01.webp first, then scheda/<barcode>/01.webp.',
+        'barcodes.csv: barcode, folder, image, enlarged (1 = AI-enlarged copy), spreadsheet, sheet, row',
+      ].join('\r\n')
+    );
+    schedaPubJob.updateDir = '';
+    if (changed.length || removed.length) {
+      const d0 = new Date();
+      const pad = (x: number) => String(x).padStart(2, '0');
+      const name = `${d0.getFullYear()}${pad(d0.getMonth() + 1)}${pad(d0.getDate())}-${pad(d0.getHours())}${pad(d0.getMinutes())}`;
+      const up = path.join(schedaUpdatesDir, name);
+      fs.mkdirSync(up, { recursive: true });
+      for (const f of changed) fs.cpSync(path.join(schedaPubDir, f), path.join(up, f), { recursive: true });
+      fs.copyFileSync(path.join(schedaPubDir, 'barcodes.csv'), path.join(up, 'barcodes.csv'));
+      fs.writeFileSync(path.join(up, 'changed.txt'), changed.join('\n') + '\n');
+      fs.writeFileSync(path.join(up, 'removed.txt'), removed.join('\n') + (removed.length ? '\n' : ''));
+      fs.writeFileSync(
+        path.join(up, 'apply.sh'),
+        [
+          '#!/bin/sh',
+          '# Usage:  sh apply.sh              (our server: pictures -> /srv/img/scheda, list -> /srv/img-meta/scheda)',
+          '#         sh apply.sh /path/to/scheda [/path/for/list]',
+          '#   spreadsheet pictures only: never into /srv/img/prodotti (the app\'s pictures)',
+          'set -e',
+          'DEST="${1:-/srv/img/scheda}"',
+          'LISTS="${2:-/srv/img-meta/scheda}"',
+          'case "$DEST" in */prodotti|*/prodotti/) echo "refusing: $DEST is the app picture folder"; exit 1;; esac',
+          'mkdir -p "$DEST"',
+          'HERE="$(cd "$(dirname "$0")" && pwd)"',
+          'while IFS= read -r f; do [ -n "$f" ] || continue; rm -rf "$DEST/$f"; cp -r "$HERE/$f" "$DEST/$f"; done < "$HERE/changed.txt"',
+          'while IFS= read -r f; do [ -n "$f" ] || continue; rm -rf "$DEST/$f"; done < "$HERE/removed.txt"',
+          'mkdir -p "$LISTS"; cp "$HERE/barcodes.csv" "$LISTS/"',
+          'echo "done: $(grep -c . "$HERE/changed.txt" || true) folders updated, $(grep -c . "$HERE/removed.txt" || true) removed"',
+          '',
+        ].join('\n')
+      );
+      fs.writeFileSync(
+        path.join(up, 'README.txt'),
+        [
+          `CasaTeCopy - spreadsheet picture update ${name}`,
+          '',
+          `${changed.length} barcode folders new or changed (in this package), ${removed.length} to delete (removed.txt).`,
+          'On the server: upload this folder (zip it, unzip it there), then inside it run',
+          '    sh apply.sh          (pictures -> /srv/img/scheda, barcodes.csv -> /srv/img-meta/scheda)',
+          'The first time the folder /srv/img/scheda is created by the script.',
+        ].join('\r\n')
+      );
+      schedaPubJob.updateDir = up;
+    }
+  }
+
+  router.post('/publish-scheda/run', (_req, res) => {
+    const d = need(res);
+    if (!d) return;
+    if (schedaPubJob.running) return res.status(409).json({ error: '正在生成' });
+    Object.assign(schedaPubJob, { running: true, phase: '', file: '', files: 0, filesDone: 0, filesRead: 0, pictures: 0, done: 0, total: 0, written: 0, unchanged: 0, removed: 0, error: '', warning: '', finishedAt: '', updateDir: '' });
+    runSchedaPublish(d)
+      .catch((e) => (schedaPubJob.error = e?.message || String(e)))
+      .finally(() => {
+        schedaPubJob.running = false;
+        schedaPubJob.finishedAt = nowIso();
+      });
+    res.json({ ok: true });
+  });
+
+  router.get('/publish-scheda/status', (_req, res) => {
+    let published = 0;
+    try {
+      published = Object.keys(readJson<Record<string, unknown>>(path.join(schedaPubDir, '.state.json'), {})).length;
+    } catch {}
+    res.json({ ...schedaPubJob, published, folder: schedaPubDir, sources: (getSetting('focus:paths') || []) as string[] });
   });
 
   /** One row per barcode (main and secondary) with the full picture addresses, for the app / TikTok sheets. */

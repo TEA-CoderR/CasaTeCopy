@@ -2702,6 +2702,65 @@ function PublishCard() {
   );
 }
 
+/** Every spreadsheet picture by barcode, for programs that take any picture (own folder, never the app's). */
+function SchedaPublishCard() {
+  const [st, setSt] = useState<any>(null);
+  const [err, setErr] = useState('');
+  const load = useCallback(() => {
+    api<any>('/publish-scheda/status')
+      .then(setSt)
+      .catch((e) => setErr(e.message));
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+  useEffect(() => {
+    if (!st?.running) return;
+    const t = setInterval(load, 1000);
+    return () => clearInterval(t);
+  }, [st?.running, load]);
+  const n = (v: any) => Number(v || 0).toLocaleString('it-IT');
+  return (
+    <div className={`${card} mt-3`}>
+      <h3 className="text-sm font-black text-white mb-1 flex items-center gap-2">
+        <Download className="w-4 h-4 text-amber-300" /> 采购表全部图片（给不在乎清晰度的程序用，不给 APP）
+      </h3>
+      <p className="text-[11px] text-slate-400 mb-3 leading-relaxed">
+        从重点清单那几个文件夹里的所有采购表（Excel）取出每个条码的图片，不管大小、清不清晰、带不带文字，整理到程序目录下的{' '}
+        <code className="text-slate-300">publish_scheda</code>：每个条码一个文件夹，里面是 <code className="text-slate-300">01.webp</code>（已经用 AI 放大过的用放大后的）。
+        上传到服务器的 <code className="text-slate-300">/srv/img/scheda</code>，和 APP 用的 <code className="text-slate-300">/srv/img/prodotti</code> 分开。别的程序读图：先找{' '}
+        <code className="text-slate-300">prodotti/条码/01.webp</code>，没有再找 <code className="text-slate-300">scheda/条码/01.webp</code>。每次只生成有变化的，更新包在{' '}
+        <code className="text-slate-300">publish_updates_scheda</code>。
+      </p>
+      <button
+        className={btnPrimary}
+        disabled={st?.running}
+        onClick={() => {
+          setErr('');
+          api('/publish-scheda/run', { body: {} })
+            .then(load)
+            .catch((e) => setErr(e.message));
+        }}
+      >
+        {st?.running ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />} 生成采购表图片
+      </button>
+      {st && (
+        <div className="text-[11px] text-slate-400 mt-2 tabular-nums">
+          {st.running
+            ? st.phase === 'publish'
+              ? `正在生成图片… ${n(st.done)} / ${n(st.total)}`
+              : `正在读采购表… ${n(st.filesDone)} / ${n(st.files)} ${st.file || ''}`
+            : `已有 ${n(st.published)} 个条码的图片${st.finishedAt ? `（上次：读了 ${n(st.filesRead)} 个有变化的采购表，新写入 ${n(st.written)}，没变化 ${n(st.unchanged)}，移除 ${n(st.removed)}）` : ''}${st.updateDir ? `。这次的更新包：${st.updateDir}` : ''}`}
+          {st.error && <span className="text-rose-300 ml-2">{st.error}</span>}
+          {st.warning && <div className="text-amber-300 mt-0.5">{st.warning}</div>}
+          <div className="text-slate-500 mt-0.5 break-all">文件夹：{st.folder}</div>
+        </div>
+      )}
+      {err && <div className="mt-2 text-xs text-rose-300">{err}</div>}
+    </div>
+  );
+}
+
 const PRIO_LABEL: Record<string, string> = { viscio: 'Viscio', meloni: 'Meloni', piume: 'Piùme', megacedi: 'MegaCedi', tigota: 'Tigotà', maurys: "Maury's", risparmiocasa: 'Risparmio Casa' };
 const pl = (x: string) => PRIO_LABEL[x] || siteNames[x] || SOURCE_LABEL[x] || x;
 
@@ -2811,7 +2870,12 @@ export function ProductCatalog() {
           <SourcesPanel active onGoSites={() => setTab('sites')} onChange={refresh} />
         </>
       )}
-      {tab === 'publish' && <PublishCard />}
+      {tab === 'publish' && (
+            <>
+              <PublishCard />
+              <SchedaPublishCard />
+            </>
+          )}
       {tab === 'stats' && (
         <StatsPanel
           refreshKey={refreshKey}
