@@ -4259,6 +4259,16 @@ export function createCatalog(deps: CatalogDeps): Router {
       return def;
     }
   };
+  // where the purchasing spreadsheets are: the shared folders the ordering program reads (not the local copies)
+  const SCHEDA_DEFAULT_PATHS = [
+    'D:\\SynologyDrive\\2 Griglia per gli ordini\\03 Griglia per gli ordini PDV',
+    'D:\\SynologyDrive\\2 Griglia per gli ordini\\04 Griglia per gli ordine Centrale Aquisti',
+    'D:\\SynologyDrive\\3 SCHEDA OGNI FORNITORI\\SCHEDA CLEMENTONI SPA\\SCHEDA Clementoni S.p.A 0726.xlsx',
+  ];
+  const schedaPaths = (): string[] => {
+    const v = getSetting('schedaAll:paths');
+    return Array.isArray(v) && v.length ? (v as string[]) : SCHEDA_DEFAULT_PATHS;
+  };
   function schedaSourceFiles(): string[] {
     const out: string[] = [];
     const walk = (p: string, depth: number) => {
@@ -4268,12 +4278,20 @@ export function createCatalog(deps: CatalogDeps): Router {
       } catch {
         return;
       }
+      const name = path.basename(p);
       if (st.isDirectory()) {
-        if (depth > 4) return;
+        // the orders made from the spreadsheets (生成订单, _programma …) are copies, not supplier spreadsheets
+        if (depth > 4 || (depth > 0 && (name === '生成订单' || name.startsWith('_') || name.startsWith('.')))) return;
         for (const n of fs.readdirSync(p)) walk(path.join(p, n), depth + 1);
-      } else if (/\.xlsx$/i.test(p) && !path.basename(p).startsWith('~$')) out.push(p);
+      } else if (
+        /\.xlsx$/i.test(name) &&
+        !name.startsWith('~$') &&
+        !/^(Ordine|Riepilogo)_/i.test(name) &&
+        !/备份|模版|模板|backup/i.test(name)
+      )
+        out.push(p);
     };
-    for (const p of (getSetting('focus:paths') || []) as string[]) walk(p, 0);
+    for (const p of schedaPaths()) walk(p, 0);
     return [...new Set(out)];
   }
 
@@ -4306,7 +4324,7 @@ export function createCatalog(deps: CatalogDeps): Router {
         const st = fs.statSync(f);
         sig = `${st.size}:${Math.round(st.mtimeMs)}`;
       } catch {}
-      if (sig && lib.files[f] === sig) {
+      if (sig && lib.files[f] === sig && fs.existsSync(schedaLibIndex())) {
         schedaPubJob.filesDone++;
         continue;
       }
@@ -4504,7 +4522,16 @@ export function createCatalog(deps: CatalogDeps): Router {
     try {
       published = Object.keys(readJson<Record<string, unknown>>(path.join(schedaPubDir, '.state.json'), {})).length;
     } catch {}
-    res.json({ ...schedaPubJob, published, folder: schedaPubDir, sources: (getSetting('focus:paths') || []) as string[] });
+    res.json({ ...schedaPubJob, published, folder: schedaPubDir, sources: schedaPaths(), defaultSources: SCHEDA_DEFAULT_PATHS });
+  });
+
+  /** Folders / files the spreadsheet pictures are read from (empty list = the shared folders). */
+  router.put('/publish-scheda/paths', (req, res) => {
+    const list = (Array.isArray(req.body?.paths) ? req.body.paths : [])
+      .map((x: unknown) => String(x || '').trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean);
+    setSetting('schedaAll:paths', list);
+    res.json({ ok: true, sources: schedaPaths() });
   });
 
   /** One row per barcode (main and secondary) with the full picture addresses, for the app / TikTok sheets. */

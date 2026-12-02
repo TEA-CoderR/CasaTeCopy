@@ -2706,9 +2706,13 @@ function PublishCard() {
 function SchedaPublishCard() {
   const [st, setSt] = useState<any>(null);
   const [err, setErr] = useState('');
+  const [paths, setPaths] = useState<string | null>(null);
   const load = useCallback(() => {
     api<any>('/publish-scheda/status')
-      .then(setSt)
+      .then((x) => {
+        setSt(x);
+        setPaths((p) => (p === null ? (x.sources || []).join('\n') : p));
+      })
       .catch((e) => setErr(e.message));
   }, []);
   useEffect(() => {
@@ -2726,7 +2730,7 @@ function SchedaPublishCard() {
         <Download className="w-4 h-4 text-amber-300" /> 采购表全部图片（给不在乎清晰度的程序用，不给 APP）
       </h3>
       <p className="text-[11px] text-slate-400 mb-3 leading-relaxed">
-        从重点清单那几个文件夹里的所有采购表（Excel）取出每个条码的图片，不管大小、清不清晰、带不带文字（一张图管几行的，比如同款不同尺寸，这几行的条码都用它；表里这一行没图的，用产品库里这个商品的图），整理到程序目录下的{' '}
+        从下面这几个共享文件夹里的所有采购表（Excel，不含「生成订单」里的订单）取出每个条码的图片，不管大小、清不清晰、带不带文字（一张图管几行的，比如同款不同尺寸，这几行的条码都用它；表里这一行没图的，用产品库里这个商品的图），整理到程序目录下的{' '}
         <code className="text-slate-300">publish_scheda</code>：每个条码一个文件夹，里面是 <code className="text-slate-300">01.webp</code>（已经用 AI 放大过的用放大后的）。
         上传到服务器的 <code className="text-slate-300">/srv/img/scheda</code>，和 APP 用的 <code className="text-slate-300">/srv/img/prodotti</code> 分开。别的程序读图：先找{' '}
         <code className="text-slate-300">prodotti/条码/01.webp</code>，没有再找 <code className="text-slate-300">scheda/条码/01.webp</code>。每次只生成有变化的，更新包在{' '}
@@ -2761,6 +2765,23 @@ function SchedaPublishCard() {
           <div className="text-slate-500 mt-0.5 break-all">文件夹：{st.folder}</div>
         </div>
       )}
+      <div className="mt-3 text-[11px] font-bold text-slate-300 mb-1">采购表在哪（一行一个文件夹或文件）</div>
+      <textarea className={`${input} w-full h-20 font-mono text-[11px]`} value={paths || ''} onChange={(e) => setPaths(e.target.value)} />
+      <div className="flex gap-2 mt-1">
+        <button
+          className={btnGhost}
+          onClick={() =>
+            api('/publish-scheda/paths', { method: 'PUT', body: { paths: (paths || '').split(/\r?\n/) } })
+              .then((x: any) => setPaths((x.sources || []).join('\n')))
+              .catch((e) => setErr(e.message))
+          }
+        >
+          <Check className="w-3.5 h-3.5" /> 保存
+        </button>
+        <button className={btnGhost} onClick={() => setPaths((st?.defaultSources || []).join('\n'))}>
+          恢复默认（共享文件夹）
+        </button>
+      </div>
       {err && <div className="mt-2 text-xs text-rose-300">{err}</div>}
     </div>
   );
