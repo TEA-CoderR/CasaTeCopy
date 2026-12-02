@@ -4179,6 +4179,8 @@ export function createCatalog(deps: CatalogDeps): Router {
           '# products no longer published',
           'while IFS= read -r f; do [ -n "$f" ] || continue; rm -rf "$DEST/$f"; done < "$HERE/removed.txt"',
           'mkdir -p "$LISTS"; cp "$HERE/manifest.json" "$HERE/barcodes.csv" "$LISTS/"',
+          '# programs that cached "no picture" check this file and ask again for everything when it changes',
+          'date +%s > "$DEST/_version.txt"',
           'echo "done: $(grep -c . "$HERE/changed.txt" || true) folders updated, $(grep -c . "$HERE/removed.txt" || true) removed"',
           '',
         ].join('\n')
@@ -4484,6 +4486,8 @@ export function createCatalog(deps: CatalogDeps): Router {
           'while IFS= read -r f; do [ -n "$f" ] || continue; rm -rf "$DEST/$f"; cp -r "$HERE/$f" "$DEST/$f"; done < "$HERE/changed.txt"',
           'while IFS= read -r f; do [ -n "$f" ] || continue; rm -rf "$DEST/$f"; done < "$HERE/removed.txt"',
           'mkdir -p "$LISTS"; cp "$HERE/barcodes.csv" "$LISTS/"',
+          '# programs that cached "no picture" check this file and ask again for everything when it changes',
+          'date +%s > "$DEST/_version.txt"',
           'echo "done: $(grep -c . "$HERE/changed.txt" || true) folders updated, $(grep -c . "$HERE/removed.txt" || true) removed"',
           '',
         ].join('\n')
