@@ -19,6 +19,7 @@ import { EbayClient, EbayLimitError, EBAY_DAILY_LIMIT, EBAY_DAILY_STOP, type Eba
 import { SUPPLIER_CATALOG_SCHEMA, createSupplierCatalogRouter, findSupplierItems, upsertSupplierItem, saveSupplierImage, hasSupplierItem } from './supplierCatalog';
 import { parseProductPage, maurysPictureTail } from './productDetails';
 import { PORTAL_SITES, isLoginPage, sitemapCategories, parseCategoryPage, parseProductPage as parsePortalProduct, skuVariants, type PortalProduct } from './portalCatalog';
+import { createHash } from 'crypto';
 import { sheetPictureReport } from './schedaPictures';
 import { writePublishedPicture, loadSharp, sharpLoadError, pictureSize, originalCandidates, type PublishFormat } from './imageConvert';
 import {
@@ -4402,16 +4403,20 @@ export function createCatalog(deps: CatalogDeps): Router {
       const up = (enlarged.get(bc) as any)?.file as string | undefined;
       const upFull = up ? path.join(deps.savedImagesDir, ...String(up).split('/')) : '';
       const src = it.catalog || (upFull && fs.existsSync(upFull) ? upFull : path.join(schedaLibDir, it.file));
+      // by the picture's content, not its file date: reading the spreadsheets again (new rules, a moved
+      // folder) rewrites the library files, and must not resend every unchanged picture to the server
       let sig = '';
       try {
-        const st = fs.statSync(src);
-        sig = `${format}:${src}:${st.size}:${Math.round(st.mtimeMs)}`;
+        sig = `${format}:${createHash('sha1').update(fs.readFileSync(src)).digest('hex')}`;
       } catch {
         schedaPubJob.done++;
         continue;
       }
       const prev = state[folder];
       let file = prev?.file || '';
+      // a folder published before the content signatures (its sig still names a file path): it was written from
+      // this same source, so it only takes the new signature instead of being written and sent again
+      if (prev && !/^[a-z]+:[0-9a-f]{40}$/.test(prev.sig) && prev.sig.includes(`:${src}:`) && fs.existsSync(path.join(schedaPubDir, folder, file))) prev.sig = sig;
       if (!prev || prev.sig !== sig || !fs.existsSync(path.join(schedaPubDir, folder, file))) {
         const dir = path.join(schedaPubDir, folder);
         fs.rmSync(dir, { recursive: true, force: true });
