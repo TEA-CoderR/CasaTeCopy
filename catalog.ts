@@ -4304,9 +4304,12 @@ export function createCatalog(deps: CatalogDeps): Router {
     const lib = readJson<SchedaLib>(schedaLibIndex(), { files: {}, items: {} });
     lib.missing ||= {};
     // libraries made before the picture-sharing / EMF rules: read every spreadsheet again once
-    if (getSetting('schedaAll:rules') !== 3) {
+    // libraries made under older rules (4: a barcode's own picture beats one shared from another row, whose own
+    // picture may sit in any other spreadsheet): read every spreadsheet again once. Pictures that come out the
+    // same are not published again (content signatures), so the update package holds only what really changed.
+    if (Number(getSetting('schedaAll:rules') || 0) < 4) {
       lib.files = {};
-      setSetting('schedaAll:rules', 3);
+      setSetting('schedaAll:rules', 4);
     }
     const files = schedaSourceFiles();
     schedaPubJob.files = files.length;
@@ -4338,8 +4341,14 @@ export function createCatalog(deps: CatalogDeps): Router {
         for (const p of rep.pictures) {
           const bc = searchableBarcode(p.barcode);
           const old = lib.items[bc];
-          // the same barcode in several spreadsheets: the bigger picture wins
-          if (old && old.bytes >= p.data.length) continue;
+          // the same barcode twice (several spreadsheets, or the grid and a layout sheet): its own row's picture beats
+          // one shared from another row (SAIS's LAYOUT sheet: one big shelf plan over the rows of 4 plates had replaced
+          // their own pictures), then the bigger picture wins
+          if (old) {
+            const oldOwn = !old.shared, newOwn = !p.shared;
+            if (oldOwn && !newOwn) continue;
+            if (oldOwn === newOwn && old.bytes >= p.data.length) continue;
+          }
           const name = `${safeFolder(bc)}${p.ext}`;
           if (old && old.file !== name) fs.rmSync(path.join(schedaLibDir, old.file), { force: true });
           fs.writeFileSync(path.join(schedaLibDir, name), p.data);
